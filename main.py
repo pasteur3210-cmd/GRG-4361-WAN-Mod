@@ -9,12 +9,12 @@ from unified_store import ensure_workbook, read_rows, ip_state, import_legacy_cs
 from batch_manager import active_batch, new_batch, close_batch, expected_units, is_closed, set_expected_units
 from batch_tracker import summary as batch_summary, record_reset
 
-VERSION = 'V1.1.6'
+VERSION = 'V1.1.7'
 RECORDS_ROOT = (Path(sys.executable).resolve().parent if getattr(sys,'frozen',False) else Path(__file__).resolve().parent) / 'records'
 BATCH_ID, DATA_DIR = active_batch(RECORDS_ROOT)
 ensure_workbook(DATA_DIR)
 install_reference_if_missing(DATA_DIR)
-root=tk.Tk();root.title('GRG-4361u WAN Setting Tool V1.1.6');root.geometry('1220x900')
+root=tk.Tk();root.title('GRG-4361u WAN Setting Tool V1.1.7');root.geometry('1220x900')
 frm=ttk.Frame(root,padding=14);frm.pack(fill='both',expand=True)
 entries=[]
 for i,(name,default,show) in enumerate([('DUT IP','192.168.1.1',None),('Username','root',None),('Password','', '*')]):
@@ -328,7 +328,7 @@ def start_new_batch():
         'IMPORTANT: Confirm all previous batch DUTs have been RESTORED or DISCONNECTED '
         'from the test network. Reusing live IPs can cause a collision.\n\nProceed?', parent=root):return
     try:
-        target=new_batch(RECORDS_ROOT,batch_id,operator_var.get(),physical_network_released=True,expected_count=expected,qa_reviewer=qa_reviewer,hold_reason=hold_reason,enforce_gate=True)
+        target=new_batch(RECORDS_ROOT,batch_id,operator_var.get(),physical_network_completed=True,expected_count=expected,qa_reviewer=qa_reviewer,hold_reason=hold_reason,enforce_gate=True)
     except Exception as exc:
         messagebox.showerror('New batch blocked',str(exc),parent=root);return
     # Clear old session to prevent a WAN write against a now different ledger.

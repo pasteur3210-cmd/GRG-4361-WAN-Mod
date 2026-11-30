@@ -1,4 +1,4 @@
-# GRG-4361u WAN Setting Tool V1.1.6
+# GRG-4361u WAN Setting Tool V1.1.7
 
 Windows 11 / Python 3.11 / GitHub Actions / PyInstaller. A single EXE writes records to the `records` folder next to the EXE. Run-In is handled independently by V3600GS Tool and is **not** an input to, or gate for, this application.
 
