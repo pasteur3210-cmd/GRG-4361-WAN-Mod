@@ -6,14 +6,15 @@ from threading import Thread
 from wan_tool import WanSession, comparison_summary, save_manual_review, check_identity
 from default_verify import snapshot, save_baseline, verify, baseline_path, install_reference_if_missing
 from unified_store import ensure_workbook, read_rows, ip_state, import_legacy_csv, workbook_path, ACTIVE
-from batch_manager import active_batch, new_batch
+from batch_manager import active_batch, new_batch, close_batch, expected_units, is_closed, set_expected_units
+from batch_tracker import summary as batch_summary, record_reset
 
-VERSION = 'V1.1.4'
+VERSION = 'V1.1.6'
 RECORDS_ROOT = (Path(sys.executable).resolve().parent if getattr(sys,'frozen',False) else Path(__file__).resolve().parent) / 'records'
 BATCH_ID, DATA_DIR = active_batch(RECORDS_ROOT)
 ensure_workbook(DATA_DIR)
 install_reference_if_missing(DATA_DIR)
-root=tk.Tk();root.title('GRG-4361u WAN Setting Tool V1.1.4');root.geometry('1160x830')
+root=tk.Tk();root.title('GRG-4361u WAN Setting Tool V1.1.6');root.geometry('1220x900')
 frm=ttk.Frame(root,padding=14);frm.pack(fill='both',expand=True)
 entries=[]
 for i,(name,default,show) in enumerate([('DUT IP','192.168.1.1',None),('Username','root',None),('Password','', '*')]):
@@ -115,6 +116,8 @@ def do_read():
         log(f"{k:18s} current={str(v['current']):17s} target={v['target']}  {v['status']}")
 
 def do_apply():
+    if is_closed(DATA_DIR):
+        messagebox.showerror('Batch closed','This batch is COMPLETED. WAN writes are blocked. Start a new batch.');return
     if not state['session'] or not state['session'].before_wan:
         messagebox.showwarning('Read first','Use Read & Compare first.');return
     if state['session'].mode != mode_var.get():
@@ -137,6 +140,7 @@ def do_apply():
         log('APPLY RESULT: '+result+' — '+detail)
         for k,v in comparison.items():log(f"{k}: {v['status']}")
         root.after(0,refresh_allocation)
+        root.after(0,refresh_dashboard)
         if result=='OK':
             def advance():
                 used=refresh_allocation()
@@ -205,18 +209,31 @@ def capture_golden():
 
 def check_defaults():
     if state['busy']:return
+    if is_closed(DATA_DIR):
+        messagebox.showerror('Batch released','Completed batch is read-only.');return
     try:mac,gpon=check_identity(mac_ent.get(),gpon_ent.get())
     except Exception as exc:messagebox.showerror('Identity required',str(exc));return
     if not operator_var.get().strip():messagebox.showerror('Operator required','Set Operator first.');return
     if not messagebox.askyesno('Verify default (read only)',
         'Confirm DUT Restore Default and reboot are complete.\nNo settings will be written.\nRead WAN and compare approved Golden?'):
         return
+    # Independently verify a DUT even if no WAN APPLY record is in this batch;
+    # it will remain UNLINKED and cannot contribute to Batch Completion.
+    tracked=any(r['MAC']==''.join(c for c in mac.upper() if c in '0123456789ABCDEF') and r['GPON SN']==gpon.upper() for r in batch_summary(DATA_DIR,expected_units(DATA_DIR))['rows'])
+    if tracked:
+        try:
+            record_reset(DATA_DIR,mac,gpon,operator_var.get(),entries[0].get(),mode_var.get())
+        except Exception as exc:
+            messagebox.showerror('Reset registration blocked',str(exc));return
+    else:
+        messagebox.showwarning('Independent DUT verification','No registered WAN APPLY for this DUT in this batch. Default check can proceed, but will NOT count toward Batch Completion.')
     def task():
         result,counts,rows=verify(DATA_DIR,entries[0].get(),entries[1].get(),entries[2].get(),mac,gpon,operator_var.get(),mode_var.get())
         log('DEFAULT VERIFY (independent session): '+result+' '+str(counts))
         for interface,field,expected,actual,status in rows:
             if status!='MATCH':log(f'  {interface}.{field}: expected={expected}, actual={actual} [{status}]')
         root.after(0,lambda:show_result('OK' if result=='PASS' else 'NG' if result=='FAIL' else 'VERIFY_INCOMPLETE'))
+        root.after(0,refresh_dashboard)
         root.after(0,lambda:messagebox.showinfo('Default verification',result+'\n'+str(counts)))
     run(task)
 
@@ -225,6 +242,58 @@ capturebtn.grid(row=14,column=0,columnspan=2,sticky='w',pady=4)
 defaultbtn=ttk.Button(frm,text='4. Verify Default Settings',command=check_defaults)
 defaultbtn.grid(row=14,column=2,columnspan=2,sticky='w',pady=4)
 ttk.Label(frm,text='Engineering = repeated test DUT; Production = strict IP uniqueness. Previous releases are not auto-imported.',foreground='#a46100',wraplength=980).grid(row=10,column=0,columnspan=4,sticky='e')
+
+# Completion tracking is independent of the current WAN session. It is rebuilt from
+# persistent Test History after each launch and every stage transition.
+dashboard_var=tk.StringVar(value='Batch: checking...')
+ttk.Label(frm,textvariable=dashboard_var,foreground='#a46100',wraplength=1000).grid(row=15,column=0,columnspan=4,sticky='w',pady=5)
+
+def refresh_dashboard():
+    info=batch_summary(DATA_DIR,expected_units(DATA_DIR))
+    status='COMPLETED' if is_closed(DATA_DIR) else ('READY TO CLOSE' if info['complete'] else 'HOLD')
+    dashboard_var.set(f"BATCH {BATCH_ID} | {status} | registered {info['registered']}/{info['expected'] or '?'} | Final PASS {info['passed']} | pending/FAIL {info['pending']}")
+    return info
+
+def show_batch_dashboard():
+    info=refresh_dashboard()
+    window=tk.Toplevel(root);window.title('Batch Completion — '+BATCH_ID);window.geometry('1160x480')
+    ttk.Label(window,text=dashboard_var.get(),font=('Segoe UI',12,'bold')).pack(padx=12,pady=9,anchor='w')
+    keys=['MAC','GPON SN','Target IP','WAN','Reset','Default','Final','WAN Time']
+    view=ttk.Treeview(window,columns=keys,show='headings',height=14)
+    for col in keys:
+        view.heading(col,text=col);view.column(col,width=145 if col=='GPON SN' else 125,stretch=True)
+    for rec in info['rows']:
+        view.insert('', 'end', values=[rec.get(k,'') for k in keys],tags=('pass' if rec['Final']=='PASS' else 'hold',))
+    view.tag_configure('hold',background='#fff1e6')
+    view.tag_configure('pass',background='#e5f5e9')
+    view.pack(fill='both',expand=True,padx=12,pady=4)
+    ttk.Label(window,text='Run-In is managed by V3600GS Tool independently. RESET YES alone is not Golden PASS.').pack(anchor='w',padx=12,pady=6)
+
+def close_batch_gui():
+    try:
+        if not messagebox.askyesno('Batch Completion', 'Complete this batch only when every expected DUT has WAN OK + Reset YES + Default PASS. Run-In is recorded separately. Continue?'):return
+        reviewer=simpledialog.askstring('QA release review','QA reviewer ID (different from batch creator):',parent=root)
+        if not reviewer:return
+        receipt=close_batch(DATA_DIR,reviewer)
+        refresh_dashboard();messagebox.showinfo('Batch COMPLETED','Completion record: '+str(receipt))
+    except Exception as exc:messagebox.showerror('Batch HOLD',str(exc))
+
+def set_expected_gui():
+    try:
+        if expected_units(DATA_DIR) is not None:
+            messagebox.showinfo('Quantity locked','Expected quantity already configured: '+str(expected_units(DATA_DIR)));return
+        count=simpledialog.askinteger('Previous-version batch','Set expected DUT count (1–10) for this existing batch:',minvalue=1,maxvalue=10,parent=root)
+        if count is None:return
+        if not messagebox.askyesno('Freeze expected quantity',f'Expected quantity: {count}\nThis can only be set once. Confirm?'):return
+        set_expected_units(DATA_DIR,count,operator_var.get())
+        refresh_dashboard()
+    except Exception as exc:messagebox.showerror('Expected count',str(exc))
+
+ttk.Button(frm,text='Set Expected Count (old batch)',command=set_expected_gui).grid(row=17,column=0,sticky='w',pady=3)
+
+ttk.Button(frm,text='Batch Completion Dashboard',command=show_batch_dashboard).grid(row=16,column=0,sticky='w',pady=4)
+ttk.Button(frm,text='Batch Completion Check',command=close_batch_gui).grid(row=16,column=2,sticky='w',pady=4)
+
 batch_var=tk.StringVar(value='Batch: '+BATCH_ID)
 path_var=tk.StringVar(value='Excel: '+str(workbook_path(DATA_DIR)))
 ttk.Label(frm,textvariable=batch_var,foreground='#205b96').grid(row=6,column=2,columnspan=2,sticky='e')
@@ -240,6 +309,18 @@ def start_new_batch():
     if batch_id is None:return
     if not operator_var.get().strip():
         messagebox.showerror('Operator required', 'Enter Operator first.');return
+    try:
+        expected=simpledialog.askinteger('Batch expected DUT count','Expected DUT count (1–10):',minvalue=1,maxvalue=10,parent=root)
+        if expected is None:return
+    except Exception as exc:
+        messagebox.showerror('Expected count',str(exc));return
+    qa_reviewer=None;hold_reason=None
+    if BATCH_ID!='LEGACY' and not is_closed(DATA_DIR):
+        messagebox.showwarning('Previous batch OPEN/HOLD','Current batch is not completed. A QA exception with reason is required before switching. Previous batch remains HOLD.')
+        qa_reviewer=simpledialog.askstring('QA reviewer attestation','QA reviewer ID (different from current operator):',parent=root)
+        if not qa_reviewer:return
+        hold_reason=simpledialog.askstring('QA exception reason','Why must a new batch start before prior batch release?',parent=root)
+        if not hold_reason:return
     if not messagebox.askyesno('CONFIRM IP REUSE / NEW BATCH',
         'Start a NEW batch and reset this batch\'s .121–.130 allocation list?\n\n'
         'Previous batch records will NOT be deleted.\n'
@@ -247,7 +328,7 @@ def start_new_batch():
         'IMPORTANT: Confirm all previous batch DUTs have been RESTORED or DISCONNECTED '
         'from the test network. Reusing live IPs can cause a collision.\n\nProceed?', parent=root):return
     try:
-        target=new_batch(RECORDS_ROOT,batch_id,operator_var.get(),physical_network_released=True)
+        target=new_batch(RECORDS_ROOT,batch_id,operator_var.get(),physical_network_released=True,expected_count=expected,qa_reviewer=qa_reviewer,hold_reason=hold_reason,enforce_gate=True)
     except Exception as exc:
         messagebox.showerror('New batch blocked',str(exc),parent=root);return
     # Clear old session to prevent a WAN write against a now different ledger.
@@ -258,7 +339,7 @@ def start_new_batch():
     batch_var.set('Batch: '+BATCH_ID)
     path_var.set('Excel: '+str(workbook_path(DATA_DIR)))
     mac_ent.delete(0,'end');gpon_ent.delete(0,'end')
-    ip_var.set(ip_choices[0]);refresh_allocation();mac_ent.focus_set()
+    ip_var.set(ip_choices[0]);refresh_allocation();refresh_dashboard();mac_ent.focus_set()
     show_result('NOT TESTED')
     log('NEW BATCH: '+BATCH_ID+' | new independent IP pool .121–.130 | Excel: '+str(workbook_path(DATA_DIR)))
     messagebox.showinfo('New Batch created','Batch: '+BATCH_ID+'\nIP pool reset for this batch.\nPrior batch records are preserved.\n'+str(target),parent=root)
@@ -266,8 +347,8 @@ def start_new_batch():
 newbatchbtn=ttk.Button(frm,text='New Batch / Reset IP Allocation',command=start_new_batch)
 newbatchbtn.grid(row=12,column=3,sticky='e',pady=3)
 
-text=tk.Text(frm,width=135,height=26,font=('Consolas',10));text.grid(row=13,column=0,columnspan=4,sticky='nsew',pady=10)
-frm.rowconfigure(13,weight=1);frm.columnconfigure(2,weight=1)
+text=tk.Text(frm,width=135,height=26,font=('Consolas',10));text.grid(row=18,column=0,columnspan=4,sticky='nsew',pady=10)
+frm.rowconfigure(18,weight=1);frm.columnconfigure(2,weight=1)
 
 def shutdown():
     if state['busy']:
@@ -275,6 +356,7 @@ def shutdown():
     if state['session']:state['session'].close()
     root.destroy()
 refresh_allocation()
+refresh_dashboard()
 mac_ent.focus_set()
 root.protocol('WM_DELETE_WINDOW',shutdown)
 root.mainloop()

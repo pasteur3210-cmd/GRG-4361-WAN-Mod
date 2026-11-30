@@ -35,6 +35,6 @@ def test_upgrade_closes_zip_before_atomic_replace(tmp_path,monkeypatch):
     assert not _active_archives
     wb=load_workbook(path)
     try:
-        assert len(wb.sheetnames)==5
+        assert len(wb.sheetnames)==6
         assert wb.worksheets[0]['A2'].value=='historic-row'
     finally:wb.close()

@@ -11,13 +11,14 @@ from xml.etree import ElementTree as ET
 import csv, io, json, os, tempfile, time, zipfile, re
 
 FILE = 'GRG4361_WAN_Master_Record.xlsx'
-SHEETS = ['WAN Setting Master Record', 'IP Allocation', 'Test History', 'Default Verification Summary', 'Default Verification Detail']
+SHEETS = ['WAN Setting Master Record', 'IP Allocation', 'Test History', 'Default Verification Summary', 'Default Verification Detail', 'Batch Summary']
 HEADERS = [
  ['Time','Version','Mode','Router IP','Stage','Result','MAC','GPON SN','Target IP','Operator','Details','Before JSON','After JSON'],
  ['Time','Event','Result','Mode','Operator','MAC','GPON SN','Target IP','Router IP','Notes'],
  ['Time','Version','Mode','Router IP','Stage','Result','MAC','GPON SN','Target IP','Operator','Notes'],
  ['Time','Version','Mode','Router IP','MAC','GPON SN','Operator','Result','MATCH','DIFF','UNKNOWN','Golden SHA256','Details'],
- ['Time','MAC','GPON SN','Interface','Field','Expected','Actual','Result','Golden SHA256']]
+ ['Time','MAC','GPON SN','Interface','Field','Expected','Actual','Result','Golden SHA256'],
+ ['MAC','GPON SN','Target IP','WAN','Reset','Default','Final','WAN Time','Default Time','Notes']]
 NS='http://schemas.openxmlformats.org/spreadsheetml/2006/main'
 PKG='http://schemas.openxmlformats.org/package/2006/relationships'
 RNS='http://schemas.openxmlformats.org/officeDocument/2006/relationships'
@@ -49,13 +50,21 @@ def _sheet_xml(rows):
  return ET.tostring(root,encoding='utf-8',xml_declaration=True)
 
 def _write(path,data):
+ # Recompute Batch Summary using the same in-memory Test History, so the
+ # dashboard is updated atomically with every WAN / Reset / Default event.
+ if len(data)>5:
+  from batch_tracker import batch_rows
+  # batch_rows() uses disk. Instead feed the in-memory rows to the pure helper.
+  from batch_tracker import rows_from_history
+  summary_rows=rows_from_history([dict(zip(HEADERS[2],r)) for r in data[2][1:]])
+  data[5]=[list(HEADERS[5])]+[[r.get(h,'') for h in HEADERS[5]] for r in summary_rows]
  path.parent.mkdir(parents=True,exist_ok=True)
  fd,tmp=tempfile.mkstemp(prefix='.wan_xlsx_',suffix='.tmp',dir=path.parent);os.close(fd)
  try:
   template=Path(__file__).resolve().parent/'template.xlsx'
   with zipfile.ZipFile(template) as source, zipfile.ZipFile(tmp,'w',compression=zipfile.ZIP_DEFLATED) as dest:
    for item in source.infolist():
-    match=re.fullmatch(r'xl/worksheets/sheet([1-5])\.xml',item.filename)
+    match=re.fullmatch(r'xl/worksheets/sheet([1-6])\.xml',item.filename)
     content=_sheet_xml(data[int(match.group(1))-1]) if match else source.read(item.filename)
     dest.writestr(item.filename,content)
   try:
@@ -79,7 +88,7 @@ def _read(path):
    root=ET.fromstring(z.read(f'xl/worksheets/sheet{i}.xml'))
    sheet=[]
    for row in root.findall(f'.//{{{NS}}}sheetData/{{{NS}}}row'):
-    values=['']*len(HEADERS[i-1])
+    values=['']*(max(len(HEADERS[i-1]),12) if i==6 else len(HEADERS[i-1]))
     for c in row.findall(f'{{{NS}}}c'):
      ref=c.get('r','');letters=re.match('[A-Z]+',ref)
      if not letters:continue
@@ -92,6 +101,11 @@ def _read(path):
      else:value=val.text if val is not None else ''
      values[idx-1]=value or ''
     sheet.append(values)
+   # Earlier V1.1.5 Batch Summary had two Run-In columns.
+   # Remap by header names instead of interpreting their old positions as new fields.
+   if i==6 and sheet and 'Run-In' in sheet[0]:
+    old_header=sheet[0]
+    sheet=[list(HEADERS[i-1])]+[[row[old_header.index(h)] if h in old_header else '' for h in HEADERS[i-1]] for row in sheet[1:]]
    data.append(sheet or [list(HEADERS[i-1])])
  return data
 
@@ -126,6 +140,14 @@ def ensure_workbook(folder):
    # Read and close the archive completely BEFORE writing the upgraded workbook.
    with zipfile.ZipFile(path) as z:
     needs_upgrade = f'xl/worksheets/sheet{len(SHEETS)}.xml' not in z.namelist()
+   # A V1.1.5 workbook has six sheets but a different Batch Summary schema.
+   # Rewrite only after all XLSX file handles have closed (Windows-safe).
+   if not needs_upgrade:
+    with zipfile.ZipFile(path) as z:
+     old_root=ET.fromstring(z.read('xl/worksheets/sheet6.xml'))
+     first=old_root.find(f'.//{{{NS}}}sheetData/{{{NS}}}row')
+     header_text=' '.join(''.join(t.text or '' for t in c.iter(f'{{{NS}}}t')) for c in first) if first is not None else ''
+     needs_upgrade='Run-In' in header_text
    if needs_upgrade:
     existing=_read(path)
     _write(path,existing)

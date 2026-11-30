@@ -56,7 +56,7 @@ def _write_state(root, batch_id):
             os.unlink(tmp)
 
 
-def new_batch(root, batch_id, operator, physical_network_released=False):
+def new_batch(root, batch_id, operator, physical_network_completed=False, expected_count=10, qa_reviewer=None, hold_reason=None, enforce_gate=False):
     """Create isolated master/ledger, preserve prior workbook and approved Golden.
 
     GUI is responsible for a separate explicit confirmation that the previous
@@ -65,14 +65,32 @@ def new_batch(root, batch_id, operator, physical_network_released=False):
     from unified_store import ensure_workbook
     from default_verify import BASELINE, install_reference_if_missing, load_baseline
 
+    if not isinstance(expected_count,int) or not 1 <= expected_count <= 10:
+        raise ValueError('Expected DUT count must be 1–10')
     root = Path(root)
     batch_id = validate_batch_id(batch_id)
     if not operator or not str(operator).strip():
         raise ValueError('Operator required to start a new batch.')
-    if not physical_network_released:
+    if not physical_network_completed:
         raise ValueError('Confirm all previous batch DUTs have been restored/disconnected from the test network before resetting IP allocation.')
     root.mkdir(parents=True, exist_ok=True)
     old_id, old_folder = active_batch(root)
+    target = root / BATCHES_DIR / batch_id
+    if target.exists():
+        raise FileExistsError(f'Batch {batch_id} already exists. Reusing an old batch ID is blocked to prevent mixing test histories.')
+    if enforce_gate and old_id!='LEGACY':
+        from batch_tracker import summary
+        previous=summary(old_folder,expected_units(old_folder))
+        if not is_closed(old_folder):
+            if not str(qa_reviewer or '').strip() or not str(hold_reason or '').strip():
+                raise ValueError('Previous batch is OPEN/HOLD. QA reviewer and exception reason are required to start another batch.')
+            if str(qa_reviewer).strip().casefold()==str(operator).strip().casefold():
+                raise ValueError('QA exception reviewer must differ from the current operator.')
+            exception=old_folder/'batch_hold_exception.json'
+            exception.write_text(json.dumps({'new_batch':batch_id,'qa_reviewer':qa_reviewer,'reason':hold_reason,
+                'previous_status':{'registered':previous['registered'],'passed':previous['passed'],'expected':previous['expected']},
+                'recorded_at':datetime.now().isoformat(timespec='seconds'),
+                'authorization':'QA reviewer attestation only; no credential verification'},ensure_ascii=False,indent=2),encoding='utf-8')
     if old_id == batch_id:
         raise ValueError('This batch is already active.')
     target = root / BATCHES_DIR / batch_id
@@ -94,11 +112,11 @@ def new_batch(root, batch_id, operator, physical_network_released=False):
             load_baseline(target)
         ensure_workbook(target)
         (target / 'batch_info.json').write_text(json.dumps({
-            'batch_id': batch_id, 'operator': str(operator).strip(),
+            'batch_id': batch_id, 'operator': str(operator).strip(), 'expected_units': expected_count,
             'started_at': datetime.now().isoformat(timespec='seconds'),
             'previous_batch': old_id,
             'ip_pool': ['192.168.2.%d' % x for x in range(121,131)],
-            'previous_batch_test_network_released_confirmed': True,
+            'previous_batch_test_network_completed_confirmed': True,
         }, ensure_ascii=False, indent=2), encoding='utf-8')
         # Commit the switch only after the fresh workbook and Golden are ready.
         _write_state(root, batch_id)
@@ -107,3 +125,46 @@ def new_batch(root, batch_id, operator, physical_network_released=False):
         # subsequent use of same name is prevented until manually reconciled.
         raise
     return target
+
+
+def expected_units(folder):
+    info=Path(folder)/'batch_info.json'
+    if not info.exists():return None
+    value=json.loads(info.read_text(encoding='utf-8')).get('expected_units')
+    return int(value) if value is not None else None
+
+
+def close_batch(folder,operator):
+    from batch_tracker import summary
+    folder=Path(folder)
+    expected=expected_units(folder)
+    if expected is None:
+        raise ValueError('Batch HOLD: expected DUT quantity is not configured. For V1.1.4 batches use Set Expected Count; for LEGACY create a numbered batch.')
+    status=summary(folder,expected)
+    if not status['complete']:
+        raise ValueError(f"Batch HOLD: {status['passed']}/{expected} Final PASS, {status['registered']} registered, {status['pending']} outstanding.")
+    receipt=folder/'batch_close.json'
+    if receipt.exists():raise ValueError('Batch already closed')
+    if not str(operator).strip():raise ValueError('QA completion reviewer required')
+    info=json.loads((folder/'batch_info.json').read_text(encoding='utf-8'))
+    if str(operator).strip().casefold()==str(info.get('operator','')).strip().casefold():
+        raise ValueError('QA completion reviewer must differ from the batch creation operator')
+    receipt.write_text(json.dumps({'status':'COMPLETED','qa_completion_reviewer':operator,'closed_at':datetime.now().isoformat(timespec='seconds'),
+                                   'expected':expected,'passed':status['passed']},ensure_ascii=False,indent=2),encoding='utf-8')
+    return receipt
+
+
+def is_closed(folder):return (Path(folder)/'batch_close.json').exists()
+
+
+def set_expected_units(folder,count,operator):
+    folder=Path(folder)
+    info=folder/'batch_info.json'
+    if not info.exists():raise ValueError('LEGACY batch cannot be completed. Create a numbered batch.')
+    if is_closed(folder):raise ValueError('Completed batch cannot be edited')
+    if expected_units(folder) is not None:raise ValueError('Expected quantity is already frozen for this batch')
+    if not isinstance(count,int) or not 1<=count<=10:raise ValueError('Expected quantity must be 1–10')
+    if not str(operator).strip():raise ValueError('Operator required')
+    obj=json.loads(info.read_text(encoding='utf-8'))
+    obj.update(expected_units=count,expected_units_set_by=operator,expected_units_set_at=datetime.now().isoformat(timespec='seconds'))
+    info.write_text(json.dumps(obj,ensure_ascii=False,indent=2),encoding='utf-8')

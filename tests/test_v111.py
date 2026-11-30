@@ -29,7 +29,7 @@ def test_unified_excel_default_history(tmp_path):
  assert len(read_rows(tmp_path,3))==2
  assert len(read_rows(tmp_path,4))==10
  assert len(read_rows(tmp_path,2))==2
- assert len(load_workbook(workbook_path(tmp_path)).sheetnames)==5
+ assert len(load_workbook(workbook_path(tmp_path)).sheetnames)==6
 
 def test_existing_3sheet_upgrade_preserves_rows(tmp_path):
  from unified_store import _write
@@ -45,6 +45,6 @@ def test_existing_3sheet_upgrade_preserves_rows(tmp_path):
  wb.close()
  ensure_workbook(tmp_path)
  after=load_workbook(path)
- assert len(after.sheetnames)==5
+ assert len(after.sheetnames)==6
  assert after.worksheets[0]['A2'].value=='old-production-record'
  after.close()
