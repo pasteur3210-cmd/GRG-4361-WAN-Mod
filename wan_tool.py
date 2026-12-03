@@ -9,7 +9,8 @@ import csv, json, ipaddress, re, time, os, uuid, contextlib, shutil
 from router_oqc.client import RouterClient, RouterError
 from router_oqc.wan_config_client import read_wan, BRIDGE_FIELDS
 from router_oqc.post_security import post_security_flag
-from unified_store import add_history, reserve as xlsx_reserve, add_allocation as xlsx_allocation
+from unified_store import add_history, reserve as xlsx_reserve, add_allocation as xlsx_allocation, last_wan_apply
+from device_identity import ensure_device_matches
 
 TARGET = {'interface':'nas0_0','vlan':1,'vid':160,'vprio':1,'cmode':1,
           'br':1,'brmode':3,'napt':0,'enable':1,'ctype':2,'mtu':1500,
@@ -229,16 +230,24 @@ class WanSession:
         self.before=None;self.token=None;self.html=None;self.before_wan=None
         self.target=dict(TARGET); self.target['ip']=target_ip
         self.mac=normalize_mac(mac) if mac else '';self.gpon_sn=re.sub(r'[^0-9A-Za-z]','',gpon_sn).upper() if gpon_sn else ''
-        self.operator=operator.strip();self.lease_id=None
+        self.operator=operator.strip();self.lease_id=None;self.identity_verified=False;self.allow_engineering_retest=False
 
     def record(self,stage,result,details,before=None,after=None):
-        add_history(self.output_dir,'V1.1.4',self.mode,self.host,stage,result,self.mac,self.gpon_sn,self.target['ip'],self.operator,details,json.dumps(before or {},ensure_ascii=False),json.dumps(after or {},ensure_ascii=False))
+        add_history(self.output_dir,'V1.1.8',self.mode,self.host,stage,result,self.mac,self.gpon_sn,self.target['ip'],self.operator,details,json.dumps(before or {},ensure_ascii=False),json.dumps(after or {},ensure_ascii=False))
         with (self.output_dir/'execution.log').open('a',encoding='utf-8') as f:f.write(f'{datetime.now().isoformat()} {stage} {result} {details}\n')
 
     def close(self):self.client.close()
 
     def read(self):
         self.client.login(self.username,self.password)
+        try:
+            ensure_device_matches(self.client,self.mac,self.gpon_sn)
+            self.identity_verified=True
+            self.record('IDENTITY','PASS','Scanned MAC and GPON SN match actual DUT status.asp/gpon.asp')
+        except Exception as exc:
+            self.identity_verified=False
+            self.record('IDENTITY','FAIL',str(exc))
+            raise
         configs,token,html=read_wan(self.client)
         wan=ensure_target_device(configs)
         self.before=configs;self.before_wan=wan;self.token=token;self.html=html
@@ -254,12 +263,32 @@ class WanSession:
 
     def apply_experimental(self,confirmation):
         if confirmation!='APPLY nas0_0':raise ValueError('Explicit confirmation required')
-        if not self.before_wan or not self.html:raise ValueError('Read WAN first')
+        if not self.before_wan or not self.html or not self.identity_verified:
+            raise ValueError('Read and verify DUT identity first')
+        # Identity is read AGAIN immediately before write (disconnect/replug protection).
+        try:
+            ensure_device_matches(self.client,self.mac,self.gpon_sn)
+            self.record('IDENTITY','PASS','Pre-POST identity re-check PASS')
+        except Exception as exc:
+            self.record('IDENTITY','FAIL','Pre-POST identity re-check: '+str(exc))
+            raise
         # Reserve this IP atomically for this identity before any device write.
         # re-read before modification and prohibit changes since initial snapshot
         configs,token,html=read_wan(self.client)
         if {c.name:config_values(c) for c in configs}!=self.snapshot_before:
             raise ValueError('WAN settings changed since snapshot. Read again.')
+        current_comparison=extended_comparison(html,self.target,compare_basic(ensure_target_device(configs),self.target))
+        current_result,_=comparison_summary(current_comparison)
+        if current_result=='OK':
+            self.record('APPLY_BLOCKED','ALREADY_CONFIGURED','19/19 target settings already match; no WAN POST')
+            raise ValueError('ALREADY CONFIGURED: no repeat WAN POST permitted')
+        if current_result=='VERIFY_INCOMPLETE':
+            self.record('APPLY_BLOCKED','VERIFY_INCOMPLETE','Cannot safely apply when WAN readback is incomplete')
+            raise ValueError('WAN readback is incomplete; apply blocked')
+        previous=last_wan_apply(self.output_dir,self.mac,self.gpon_sn)
+        if previous and previous.get('Result')=='OK' and not (self.mode=='Engineering' and self.allow_engineering_retest):
+            self.record('APPLY_BLOCKED','DUPLICATE','DUT previously APPLY OK in current batch; no WAN POST')
+            raise ValueError('DUPLICATE DUT: previous WAN APPLY OK in this Batch. Start a new Batch, or authorize Engineering retest.')
         fields=build_payload(self.target,token,html)  # fails closed until checksum is verified
         xlsx_reserve(self.output_dir,self.mode,self.operator,self.mac,self.gpon_sn,self.target['ip'],self.host)
         # Important: requests accepts a tuple list; its fallback raw transport uses urlencode too.

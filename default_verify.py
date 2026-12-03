@@ -6,15 +6,18 @@ from datetime import datetime
 from router_oqc.client import RouterClient
 from router_oqc.wan_config_client import read_wan
 from wan_tool import config_values
-from unified_store import add_default_verification
+from unified_store import add_default_verification, add_history
+from device_identity import ensure_device_matches
 
 BASELINE='GRG4361_Factory_Default_Golden.json'
-VERSION='V1.1.6'
+VERSION='V1.1.8'
 
-def snapshot(host,username,password):
+def snapshot(host,username,password,mac=None,gpon=None):
     client=RouterClient(host.strip(),protocol='http',timeout=12)
     try:
         client.login(username,password)
+        if mac is not None or gpon is not None:
+            ensure_device_matches(client,mac,gpon)
         configs,_,_=read_wan(client)
         data={x.name:config_values(x) for x in configs}
         required={'nas0_0','nas0_1','nas0_2'}
@@ -80,7 +83,15 @@ def compare_defaults(expected,actual):
 def verify(folder,host,user,password,mac,gpon,operator,mode):
     install_reference_if_missing(folder)
     item=load_baseline(folder)
-    current=snapshot(host,user,password)
+    try:
+        current=snapshot(host,user,password,mac,gpon)
+    except Exception as exc:
+        # Identity/read failures are not a default PASS; retain an auditable event.
+        add_history(folder,VERSION,mode,host,'IDENTITY','FAIL',mac,gpon,'',operator,
+                    'Default verify blocked before comparison: '+str(exc))
+        raise
+    add_history(folder,VERSION,mode,host,'IDENTITY','PASS',mac,gpon,'',operator,
+                'Actual DUT status.asp MAC and gpon.asp GPON SN match scanned values')
     result,counts,rows=compare_defaults(item['interfaces'],current)
     from unified_store import last_wan_apply
     linked=last_wan_apply(folder,mac,gpon)

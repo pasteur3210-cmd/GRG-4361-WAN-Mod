@@ -9,12 +9,12 @@ from unified_store import ensure_workbook, read_rows, ip_state, import_legacy_cs
 from batch_manager import active_batch, new_batch, close_batch, expected_units, is_closed, set_expected_units
 from batch_tracker import summary as batch_summary, record_reset
 
-VERSION = 'V1.1.7'
+VERSION = 'V1.1.8'
 RECORDS_ROOT = (Path(sys.executable).resolve().parent if getattr(sys,'frozen',False) else Path(__file__).resolve().parent) / 'records'
 BATCH_ID, DATA_DIR = active_batch(RECORDS_ROOT)
 ensure_workbook(DATA_DIR)
 install_reference_if_missing(DATA_DIR)
-root=tk.Tk();root.title('GRG-4361u WAN Setting Tool V1.1.7');root.geometry('1220x900')
+root=tk.Tk();root.title('GRG-4361u WAN Setting Tool V1.1.8');root.geometry('1220x900')
 frm=ttk.Frame(root,padding=14);frm.pack(fill='both',expand=True)
 entries=[]
 for i,(name,default,show) in enumerate([('DUT IP','192.168.1.1',None),('Username','root',None),('Password','', '*')]):
@@ -125,6 +125,17 @@ def do_apply():
     if (state['session'].target['ip']!=ip_var.get() or
         (state['session'].mac,state['session'].gpon_sn)!=check_identity(mac_ent.get(),gpon_ent.get())):
         messagebox.showwarning('Read again','Device identity or target IP changed. Read & Compare again first.');return
+    from unified_store import last_wan_apply
+    last = last_wan_apply(DATA_DIR, state['session'].mac, state['session'].gpon_sn)
+    if last and last.get('Result')=='OK':
+        if mode_var.get()!='Engineering':
+            messagebox.showerror('Duplicate DUT','This DUT already has WAN APPLY OK in the current Batch. WAN write blocked.');return
+        why=simpledialog.askstring('Engineering Retest Authorization',
+            'Previous WAN APPLY OK exists. Type RETEST to authorize a NEW test cycle:',parent=root)
+        if why!='RETEST':return
+        state['session'].allow_engineering_retest=True
+    else:
+        state['session'].allow_engineering_retest=False
     if mode_var.get()=='Production' and not read_rows(DATA_DIR,1):
         if not messagebox.askyesno('Production allocation check','The Excel allocation list is EMPTY.\nConfirm existing DUT assignments have been audited (or import legacy CSV first).\nProceed with a new production allocation?'):
             return
@@ -220,14 +231,21 @@ def check_defaults():
     # Independently verify a DUT even if no WAN APPLY record is in this batch;
     # it will remain UNLINKED and cannot contribute to Batch Completion.
     tracked=any(r['MAC']==''.join(c for c in mac.upper() if c in '0123456789ABCDEF') and r['GPON SN']==gpon.upper() for r in batch_summary(DATA_DIR,expected_units(DATA_DIR))['rows'])
-    if tracked:
-        try:
-            record_reset(DATA_DIR,mac,gpon,operator_var.get(),entries[0].get(),mode_var.get())
-        except Exception as exc:
-            messagebox.showerror('Reset registration blocked',str(exc));return
-    else:
+    if not tracked:
         messagebox.showwarning('Independent DUT verification','No registered WAN APPLY for this DUT in this batch. Default check can proceed, but will NOT count toward Batch Completion.')
     def task():
+        # Check identity BEFORE recording Reset confirmation; a wrong DUT cannot
+        # create a misleading event for the scanned unit.
+        from device_identity import ensure_device_matches
+        from router_oqc.client import RouterClient
+        client=RouterClient(entries[0].get(),protocol='http',timeout=12)
+        try:
+            client.login(entries[1].get(),entries[2].get())
+            ensure_device_matches(client,mac,gpon)
+        finally:
+            client.close()
+        if tracked:
+            record_reset(DATA_DIR,mac,gpon,operator_var.get(),entries[0].get(),mode_var.get())
         result,counts,rows=verify(DATA_DIR,entries[0].get(),entries[1].get(),entries[2].get(),mac,gpon,operator_var.get(),mode_var.get())
         log('DEFAULT VERIFY (independent session): '+result+' '+str(counts))
         for interface,field,expected,actual,status in rows:

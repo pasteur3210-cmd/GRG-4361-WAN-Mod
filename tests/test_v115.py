@@ -1,4 +1,4 @@
-"""V1.1.7 batch completion regression and compatibility tests."""
+"""V1.1.8 batch completion regression and compatibility tests."""
 import json
 import pytest
 from zipfile import ZipFile
@@ -9,10 +9,10 @@ from batch_manager import new_batch, close_batch, active_batch, expected_units, 
 MAC='3872C0112255';GPON='CMTDC0112255';IP='192.168.2.121';HOST='192.168.1.1'
 
 def apply(folder, mac=MAC, gpon=GPON, ip=IP):
-    add_history(folder,'V1.1.7','Production',HOST,'APPLY','OK',mac,gpon,ip,'OP1','19/19 MATCH')
+    add_history(folder,'V1.1.8','Production',HOST,'APPLY','OK',mac,gpon,ip,'OP1','19/19 MATCH')
 
 def verify(folder, result='PASS'):
-    add_default_verification(folder,'V1.1.7','Production',HOST,MAC,GPON,'OP1',result,
+    add_default_verification(folder,'V1.1.8','Production',HOST,MAC,GPON,'OP1',result,
        {'MATCH':57 if result=='PASS' else 56,'DIFF':0 if result=='PASS' else 1,'UNKNOWN':0},'golden-hash','test',
        [('nas0_0','vid','7','7' if result=='PASS' else '160','MATCH' if result=='PASS' else 'DIFF')])
 
